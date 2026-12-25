@@ -12,13 +12,12 @@ use gpui::{
 };
 
 use crate::msg::{Emit, Msg};
-use crate::primitives::controls::{ButtonKind, CloseButton, PillButton, PushButton};
+use crate::primitives::controls::{ButtonKind, CloseButton, PushButton};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::{HAIRLINE, space};
 use crate::window::chrome::Chrome;
 
 pub const CARD_TOP: f32 = space::ML;
-pub const CARD_RADIUS: f32 = ardia_theme::tokens::radius::CARD;
 pub const CARD_PAD: f32 = space::ML;
 pub const CARD_GAP: f32 = space::S;
 
@@ -52,40 +51,45 @@ pub fn cleaned_message(count: usize) -> String {
     }
 }
 
-pub fn clean_up_messages(
-    window: &ardia_state::WindowId,
-    tabs: Vec<ardia_state::TabId>,
-) -> Vec<Msg> {
-    if tabs.is_empty() {
-        return Vec::new();
+fn cleaned_toast(window: &ardia_state::WindowId, closed: &[ardia_state::TabId]) -> Option<Action> {
+    if closed.is_empty() {
+        return None;
     }
     let undo = format!(
         "{UNDO_PREFIX}{}",
-        tabs.iter()
+        closed
+            .iter()
             .map(|t| t.as_str())
             .collect::<Vec<_>>()
             .join(",")
     );
     let mut toast = crate::popovers::toast::toast(
-        cleaned_message(tabs.len()),
+        cleaned_message(closed.len()),
         ardia_state::windows::ToastKind::Undo,
         Some(&undo),
         crate::sidebar::motion_clock::now_ms(),
     );
     toast.icon = Some("wand.and.stars".to_owned());
-    vec![
-        Msg::Store(Action::CleanUpTabs { tabs }),
-        Msg::Store(Action::PushToast {
-            window: window.clone(),
-            toast,
-        }),
-    ]
+    Some(Action::PushToast {
+        window: window.clone(),
+        toast,
+    })
 }
 
-pub fn clean_up_now(state: &ardia_state::BrowserState, window: &ardia_state::WindowId) -> Vec<Msg> {
+pub fn clean_up_now(host: &dyn crate::host::UiHost, window: &ardia_state::WindowId) {
+    let state = host.store().snapshot();
     let now = ardia_state::store::now_ms();
-    let tabs = clean_up_candidates(state, window.as_str(), inactive_after_ms(state), now);
-    clean_up_messages(window, tabs)
+    let unused = clean_up_candidates(&state, window.as_str(), inactive_after_ms(&state), now);
+    let mut tabs = host.tabs_safe_to_clean_up(unused);
+    if tabs.is_empty() {
+        return;
+    }
+    host.dispatch(Action::CleanUpTabs { tabs: tabs.clone() });
+    let after = host.store().snapshot();
+    tabs.retain(|tab| after.tab(tab.as_str()).is_none());
+    if let Some(toast) = cleaned_toast(window, &tabs) {
+        host.dispatch(toast);
+    }
 }
 
 pub fn can_undo(state: &ardia_state::BrowserState, arg: &str) -> bool {
@@ -189,7 +193,6 @@ pub fn upsell(c: &Chrome) -> Option<AnyElement> {
     }
     let p = *c.p;
     let (fill, stroke) = (p.group_fill, p.group_border);
-    let close_tabs = clean_up_messages(&c.window.id, candidates);
     let daily = Msg::Store(Action::UpdateSettings {
         patch: SettingsPatch::new().set("cleanUpInactiveTabsAfterMinutes", DAILY_CLEAN_UP_MINUTES),
         from_sync: false,
@@ -199,14 +202,13 @@ pub fn upsell(c: &Chrome) -> Option<AnyElement> {
         from_sync: false,
     });
     let (now_emit, daily_emit, never_emit) = (c.emit.clone(), c.emit.clone(), c.emit.clone());
-    let once = close_tabs.clone();
     Some(
         div()
             .id("clean-up-upsell")
             .debug_selector(|| "clean-up-upsell".into())
             .mt(px(CARD_TOP))
             .p(px(CARD_PAD))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(ardia_theme::tokens::radius::card()))
             .bg(fill)
             .border(px(HAIRLINE))
             .border_color(stroke)
@@ -261,29 +263,26 @@ pub fn upsell(c: &Chrome) -> Option<AnyElement> {
                     .flex_col()
                     .gap(px(CARD_GAP))
                     .child(
-                        PillButton::new("clean-up-now", "Clean Up Now", c.p)
-                            .chip()
-                            .primary(true)
+                        PushButton::new("clean-up-now", "Clean Up Now", c.p)
+                            .kind(ButtonKind::Primary)
                             .on_click(move |_, window, cx| {
                                 ardia_telemetry::counts::count("clean_up_suggestion_once");
-                                send_all(&now_emit, once.clone(), window, cx);
+                                now_emit.send(Msg::CleanUpTabs, window, cx);
                                 decline(window);
                             }),
                     )
                     .child(
-                        PillButton::new("clean-up-daily", "Auto Clean Up", c.p)
-                            .chip()
-                            .on_click(move |_, window, cx| {
+                        PushButton::new("clean-up-daily", "Auto Clean Up", c.p).on_click(
+                            move |_, window, cx| {
                                 ardia_telemetry::counts::count("clean_up_suggestion_daily");
                                 send_all(
                                     &daily_emit,
-                                    std::iter::once(daily.clone())
-                                        .chain(close_tabs.iter().cloned())
-                                        .collect(),
+                                    vec![Msg::CleanUpTabs, daily.clone()],
                                     window,
                                     cx,
                                 );
-                            }),
+                            },
+                        ),
                     ),
             )
             .child(
@@ -317,14 +316,10 @@ mod tests {
         assert_eq!(cleaned_message(1), "Cleaned Up 1 Tab");
         assert_eq!(cleaned_message(3), "Cleaned Up 3 Tabs");
         let window = ardia_state::WindowId::new("w");
-        assert!(clean_up_messages(&window, Vec::new()).is_empty());
-        let msgs = clean_up_messages(
-            &window,
-            vec![ardia_state::TabId::new("a"), ardia_state::TabId::new("b")],
-        );
-        assert_eq!(msgs.len(), 2);
-        match &msgs[1] {
-            Msg::Store(Action::PushToast { toast, .. }) => {
+        assert!(cleaned_toast(&window, &[]).is_none());
+        let closed = [ardia_state::TabId::new("a"), ardia_state::TabId::new("b")];
+        match cleaned_toast(&window, &closed) {
+            Some(Action::PushToast { toast, .. }) => {
                 assert_eq!(toast.action.as_deref(), Some("undoCleanUp:a,b"));
                 assert_eq!(toast.message, "Cleaned Up 2 Tabs");
             }

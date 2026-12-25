@@ -405,9 +405,15 @@ fn menu_row(
                 );
             }
         })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
             cx.stop_propagation();
-            super::open_bar_menu(&menu, Some(menu_id.clone()), window_handle, cx);
+            super::open_bar_menu(
+                &menu,
+                Some(menu_id.clone()),
+                event.position,
+                window_handle,
+                cx,
+            );
         })
         .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.restarted()))
         .child(
@@ -573,6 +579,9 @@ pub fn render_panels(
         (shown, ui.menus_shown.running(now))
     });
     let ui = ctx.ui.read(cx);
+    if ui.context_menu.is_some() {
+        return Vec::new();
+    }
     let panels = ui.panels.clone();
     let appear = ui.appear.clone();
     let spot = ui.spot.clone();
@@ -786,27 +795,27 @@ pub fn render_panels(
         let link_dropper = ctx.clone();
         let link_tracked = panel.clone();
         let link_ids = ids.clone();
-        let probe = CoverProbe::default();
+        let probe = if *fading {
+            CoverProbe::default()
+        } else {
+            ctx.ui.update(cx, |ui, _| {
+                ui.menu_covers
+                    .entry(super::appear_key(panel))
+                    .or_default()
+                    .clone()
+            })
+        };
         let link_probe = probe.clone();
         let marker = probe.marker();
         if !*fading && (line_slot.is_some() || into.as_ref().is_some_and(|id| ids.contains(id))) {
-            let watcher = ctx.clone();
-            let watched_probe = probe.clone();
-            let watched_spot = spot.clone();
-            let level = panel.level + 1;
-            window.on_next_frame(move |window, cx| {
-                if watcher.ui.read(cx).spot != watched_spot {
-                    return;
-                }
-                let dragging = cx.has_active_drag();
-                if !dragging || !watched_probe.uncovered_at(window.mouse_position(), window) {
-                    if dragging {
-                        ardia_telemetry::counts::count("bookmark_menu_covered_drop_markers");
-                    }
-                    let dragged = watcher.ui.read(cx).dragging.clone();
-                    super::set_spot(&watcher, None, dragged, level, cx);
-                }
-            });
+            super::drag_aim::clear_covered_spot(
+                ctx,
+                &probe,
+                spot.clone(),
+                panel.level + 1,
+                window,
+                || ardia_telemetry::counts::count("bookmark_menu_covered_drop_markers"),
+            );
         }
         let menu_key = format!("menu:{}", panel.level);
         let selector = format!("bookmark-folder-menu:{}", panel.level);
@@ -833,24 +842,23 @@ pub fn render_panels(
                         .when(!*fading, |this| {
                             let panel_hover = ctx.clone();
                             let panel_level = panel.level;
-                            this.child(measure(&ctx.ui, menu_key)).on_hover(
-                                move |hovered, _, cx| {
+                            this.child(measure(&ctx.ui, menu_key))
+                                .on_hover(move |hovered, _, cx| {
                                     if *hovered {
                                         panel_hover.ui.update(cx, |ui, _| {
                                             enter_panel_hover(ui, panel_level);
                                         });
                                     }
-                                },
-                            )
-                        })
-                        .on_mouse_down_out(move |event, _, cx| {
-                            if inside_any_panel(&closer, cx, event.position) {
-                                return;
-                            }
-                            closer.ui.update(cx, |ui, cx| {
-                                ui.close_all(true);
-                                cx.notify();
-                            });
+                                })
+                                .on_mouse_down_out(move |event, _, cx| {
+                                    if inside_any_panel(&closer, cx, event.position) {
+                                        return;
+                                    }
+                                    closer.ui.update(cx, |ui, cx| {
+                                        ui.close_all(true);
+                                        cx.notify();
+                                    });
+                                })
                         })
                         .on_drag_move::<BarDrag>(move |event, window, cx| {
                             let inside = event.bounds.contains(&event.event.position)

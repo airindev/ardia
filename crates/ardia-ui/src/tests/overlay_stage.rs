@@ -1,3 +1,4 @@
+use ardia_state::model::Orientation;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::tabs::FindState;
 use ardia_state::{Action, NewTab, TabId};
@@ -120,6 +121,92 @@ fn overlays_slide_back_up_once_the_find_bar_closes(cx: &mut TestAppContext) {
     assert_eq!(browser.drawn(cx, "handoff-pill").top(), resting);
 }
 
+fn split_pair(cx: &mut TestAppContext) -> (Browser, TabId, TabId) {
+    let (browser, left) = web_in(cx, "toolbar");
+    let right = browser.new_tab(cx, "https://second.example/story");
+    browser.split_tabs(
+        cx,
+        vec![left.clone(), right.clone()],
+        Orientation::Horizontal,
+    );
+    browser.activate_tab(cx, &left);
+    browser.settle_split_motion(cx);
+    (browser, left, right)
+}
+
+fn pane_find(browser: &Browser, cx: &mut TestAppContext) -> Bounds<Pixels> {
+    browser
+        .bounds(cx, "find-bar")
+        .or_else(|| browser.bounds(cx, "find-bar-pane"))
+        .expect("a find bar is drawn")
+}
+
+fn pill_tops_while(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    focus: &TabId,
+    for_ms: u64,
+) -> Vec<Pixels> {
+    browser.activate_tab(cx, focus);
+    (0..for_ms / 16)
+        .map(|_| {
+            frames(browser, cx, 16);
+            browser.drawn(cx, "handoff-pill").top()
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_handoff_in_the_other_pane_stacks_under_that_panes_find_bar(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, left, right) = split_pair(cx);
+    open_find(&browser, cx, &right);
+    handoff_pill(&browser, &right);
+    browser.activate_tab(cx, &left);
+    frames(&browser, cx, 400);
+    let find = pane_find(&browser, cx);
+    let pill = browser.drawn(cx, "handoff-pill");
+    assert_apart("find and pill", find, pill);
+    assert!(pill.top() >= find.bottom(), "{pill:?} under {find:?}");
+}
+
+#[gpui::test]
+fn switching_panes_keeps_the_stacked_handoff_in_place(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, left, right) = split_pair(cx);
+    open_find(&browser, cx, &right);
+    handoff_pill(&browser, &right);
+    frames(&browser, cx, 400);
+    let stacked = browser.drawn(cx, "handoff-pill").top();
+    for focus in [&right, &left, &right] {
+        for top in pill_tops_while(&browser, cx, focus, 400) {
+            assert_eq!(
+                top, stacked,
+                "focusing {focus} keeps the pill at {stacked:?}"
+            );
+        }
+    }
+    assert!(stacked >= pane_find(&browser, cx).bottom());
+}
+
+#[gpui::test]
+fn a_find_bar_in_one_pane_leaves_the_other_panes_handoff_alone(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, left, right) = split_pair(cx);
+    handoff_pill(&browser, &right);
+    frames(&browser, cx, 400);
+    let resting = browser.drawn(cx, "handoff-pill").top();
+    open_find(&browser, cx, &left);
+    for focus in [&left, &right, &left] {
+        for top in pill_tops_while(&browser, cx, focus, 400) {
+            assert_eq!(
+                top, resting,
+                "focusing {focus} leaves the pill at {resting:?}"
+            );
+        }
+    }
+}
+
 fn window_with_alert(cx: &mut TestAppContext) -> (Browser, TabId) {
     use crate::live::{CalendarEvent, CalendarView};
     let browser = Browser::open_with(cx, |host| {
@@ -231,6 +318,7 @@ fn the_agent_pill_centres_on_the_window_beside_an_open_sidebar(cx: &mut TestAppC
                 caller: Some(ControlCaller {
                     name: "Claude Code".into(),
                     app: None,
+                    title: None,
                 }),
                 hidden: false,
             });

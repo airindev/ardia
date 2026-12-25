@@ -44,10 +44,24 @@ impl DownloadsQuestion {
             keep: "Cancel".to_owned(),
         }
     }
+
+    pub fn prompt(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> futures::channel::oneshot::Receiver<usize> {
+        window.prompt(
+            gpui::PromptLevel::Warning,
+            &self.title,
+            Some(&self.detail),
+            &[self.leave.as_str(), self.keep.as_str()],
+            cx,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DownloadsChoice {
+pub(crate) struct DownloadsChoice {
     pub(super) leave: bool,
     pub(super) chosen: bool,
 }

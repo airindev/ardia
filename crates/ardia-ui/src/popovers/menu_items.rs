@@ -1,8 +1,11 @@
+mod profiles;
+
 use std::sync::Arc;
 
 use ardia_state::groups::GroupColor;
 use ardia_state::live::{LiveCommand, LiveFolderKind};
 use ardia_state::model::{PageKind, TabLayout, TabPin};
+use ardia_state::omnibox::copied_link::copied_links;
 use ardia_state::omnibox::url::clean_url;
 use ardia_state::settings::{AddressBar, BookmarksBar, SettingsPatch};
 use ardia_state::splits::SplitSide;
@@ -19,6 +22,7 @@ use crate::popovers::tab_menu_extras::{
     TabExtras, container_entries, new_tab_container_entries, pip_entries, unread_entries,
 };
 use crate::primitives::icons::Icon;
+use crate::primitives::pop_up_menu::profile_menu_rows;
 use crate::primitives::theme_bridge::hsla;
 use crate::sidebar::group_list::group_tint;
 
@@ -47,29 +51,16 @@ pub fn copied_link_message(url: &str) -> &'static str {
 }
 
 pub fn link_text(tabs: &[&Tab], markdown: bool) -> Option<String> {
-    let lines: Vec<String> = tabs
+    let links: Vec<(String, &str)> = tabs
         .iter()
         .filter(|t| !t.url.is_empty())
-        .map(|t| {
-            let url = clean_url(&t.url);
-            if markdown {
-                format!("[{}]({url})", t.display_title().replace(['[', ']'], ""))
-            } else {
-                url
-            }
-        })
+        .map(|t| (t.display_title(), t.url.as_str()))
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(if markdown && lines.len() > 1 {
-        lines
-            .iter()
-            .map(|line| format!("- {line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        lines.join("\n")
+    (!links.is_empty()).then(|| {
+        copied_links(
+            links.iter().map(|(title, url)| (title.as_str(), *url)),
+            markdown,
+        )
     })
 }
 
@@ -92,14 +83,6 @@ fn copy_items(tabs: &[&Tab], titles: (&str, &str), shortcuts: [Option<String>; 2
         alternate = alternate.msg(Msg::Copy(text));
     }
     primary.alternate(alternate).entry()
-}
-
-fn away_from_pin(tab: &Tab) -> bool {
-    tab.pinned_url.as_deref().is_some_and(|pinned| {
-        !pinned.is_empty()
-            && !tab.url.is_empty()
-            && !crate::sidebar::away_title::same_page(&clean_url(&tab.url), &clean_url(pinned))
-    })
 }
 
 fn pinned_section_title(state: &BrowserState, tab: &Tab) -> String {
@@ -166,31 +149,6 @@ fn window_items(
         .collect()
 }
 
-fn profile_items(
-    state: &BrowserState,
-    current: impl Fn(&ardia_state::ProfileId) -> bool,
-    msgs: impl Fn(&ardia_state::ProfileId) -> Vec<Msg>,
-) -> Vec<MenuEntry> {
-    state
-        .profile_order
-        .iter()
-        .filter_map(|id| state.profile(id.as_str()).map(|p| (id, p)))
-        .map(|(id, profile)| {
-            let here = current(id);
-            let mut item = MenuItem::new(
-                SharedString::from(format!("profile:{id}")),
-                profile.name.clone(),
-            )
-            .checked(here)
-            .enabled(!here);
-            for msg in msgs(id) {
-                item = item.msg(msg);
-            }
-            item.entry()
-        })
-        .collect()
-}
-
 fn move_to_profile(tabs: &[TabId], profile: &ardia_state::ProfileId) -> Vec<Msg> {
     vec![store(Action::MoveTabsToProfile {
         tabs: tabs.to_vec(),
@@ -213,7 +171,7 @@ fn destinations(
         "moveToProfile",
         "Profile",
         Some(Icon::Person),
-        profile_items(state, current, move_to),
+        profiles::profile_items(state, current, move_to),
     );
     if let MenuEntry::Submenu(sub) = &mut profile {
         sub.enabled = !incognito;
@@ -542,7 +500,7 @@ fn facts(state: &BrowserState, window: &BrowserWindow, tab: &Tab) -> Facts {
 }
 
 fn pin_items(state: &BrowserState, tab: &Tab, f: &Facts) -> Vec<MenuEntry> {
-    let reset = (f.housed && away_from_pin(tab)).then(|| {
+    let reset = (f.housed && ardia_state::actions::left_home(tab)).then(|| {
         MenuItem::new("backToPin", "Reset Pinned Tab")
             .icon(Icon::Undo)
             .shortcut(hint_when(f.active, state, "returnToPinnedUrl"))
@@ -563,10 +521,12 @@ fn pin_items(state: &BrowserState, tab: &Tab, f: &Facts) -> Vec<MenuEntry> {
         );
     } else if tab.pin.is_none() {
         if f.split.is_none() {
+            let can_pin = !f.incognito;
             out.push(
                 MenuItem::new("pinRow", "Pin Tab")
                     .icon(Icon::Pin)
-                    .shortcut(hint_when(f.active, state, "togglePinnedRow"))
+                    .enabled(can_pin)
+                    .shortcut(hint_when(f.active && can_pin, state, "togglePinnedRow"))
                     .msg(store(Action::SetPin {
                         tab: tab.id.clone(),
                         pin: Some(TabPin::Row),
@@ -612,21 +572,20 @@ fn split_items(state: &BrowserState, tab: &Tab, f: &Facts) -> Vec<MenuEntry> {
     if f.tile {
         return Vec::new();
     }
-    let open = if f.active {
-        Msg::command("openSplitPane")
-    } else {
-        Msg::Store(Action::ActivateTab {
-            tab: tab.id.clone(),
-        })
-    };
-    let mut item = MenuItem::new("split", "Open in Split View")
-        .icon(Icon::Split)
-        .shortcut(hint_when(f.active, state, "openSplitPane"))
-        .msg(open);
-    if !f.active {
-        item = item.msg(Msg::command("openSplitPane"));
-    }
-    vec![item.entry()]
+    vec![
+        MenuItem::new("split", "Open in Split View")
+            .icon(Icon::Split)
+            .shortcut(hint_when(f.active, state, "openSplitPane"))
+            .msg(if f.active {
+                Msg::command("openSplitPane")
+            } else {
+                store(Action::SplitBeside {
+                    tab: tab.id.clone(),
+                    side: SplitSide::Right,
+                })
+            })
+            .entry(),
+    ]
 }
 
 fn bookmark_folder_items(
@@ -778,6 +737,7 @@ fn move_to(state: &BrowserState, window: &BrowserWindow, tab: &Tab, f: &Facts) -
         vec![
             MenuItem::new("pinRow", pinned_section_title(state, tab))
                 .icon(Icon::Pin)
+                .enabled(!f.incognito)
                 .msg(store(Action::SetPin {
                     tab: tab.id.clone(),
                     pin: Some(TabPin::Row),
@@ -788,6 +748,7 @@ fn move_to(state: &BrowserState, window: &BrowserWindow, tab: &Tab, f: &Facts) -
         vec![
             MenuItem::new("pinTile", "Top Apps")
                 .icon(Icon::Grid)
+                .enabled(!f.incognito)
                 .msg(store(Action::SetPin {
                     tab: tab.id.clone(),
                     pin: Some(TabPin::TILE),
@@ -897,11 +858,7 @@ fn customize(state: &BrowserState, tab: &Tab, housed: bool, unread: Vec<MenuEntr
     }
     names.extend(crate::sidebar::tile_letters::menu_items(state, tab));
     if housed {
-        let away = tab.pinned_url.as_deref().is_some_and(|home| {
-            !home.is_empty()
-                && !tab.url.is_empty()
-                && !ardia_state::tabs::same_page_key(&tab.url, home)
-        });
+        let away = ardia_state::actions::left_home(tab);
         names.push(MenuEntry::Separator);
         names.push(
             MenuItem::new("replacePin", "Replace Pinned URL with Current")
@@ -991,7 +948,8 @@ fn close_items(state: &BrowserState, tab: &Tab, f: &Facts) -> Vec<MenuEntry> {
             .shortcut(hint_when(f.active, state, "closeTab"))
             .msg(store(Action::CloseTabs {
                 tabs: vec![tab.id.clone()],
-                last_closes_window: false,
+                last_closes_window: state
+                    .pointer_close_closes_window(std::slice::from_ref(&tab.id)),
             }))
             .entry(),
         MenuEntry::submenu(
@@ -1169,13 +1127,17 @@ pub fn multi_tab_menu(
     let mut placing = Vec::new();
     if !all_tiles {
         placing.push(with_msgs(
-            MenuItem::new("pinTiles", "Top Apps").icon(Icon::Grid),
+            MenuItem::new("pinTiles", "Top Apps")
+                .icon(Icon::Grid)
+                .enabled(!incognito),
             pin_all(Some(TabPin::TILE)),
         ));
     }
     if all_pinned && !all_rows {
         placing.push(with_msgs(
-            MenuItem::new("pinRows", pinned_section_title(state, tabs[0])).icon(Icon::Pin),
+            MenuItem::new("pinRows", pinned_section_title(state, tabs[0]))
+                .icon(Icon::Pin)
+                .enabled(!incognito),
             pin_all(Some(TabPin::Row)),
         ));
     }
@@ -1263,7 +1225,9 @@ pub fn multi_tab_menu(
                 )
             } else {
                 with_msgs(
-                    MenuItem::new("pinRows", format!("Pin {n} Tabs")).icon(Icon::Pin),
+                    MenuItem::new("pinRows", format!("Pin {n} Tabs"))
+                        .icon(Icon::Pin)
+                        .enabled(!incognito),
                     pin_all(Some(TabPin::Row)),
                 )
             },
@@ -1301,7 +1265,7 @@ pub fn multi_tab_menu(
                 MenuItem::new("close", format!("Close {n} Tabs")).icon(Icon::XMark),
                 vec![store(Action::CloseTabs {
                     tabs: ids.clone(),
-                    last_closes_window: false,
+                    last_closes_window: state.pointer_close_closes_window(&ids),
                 })],
             ),
             with_msgs(
@@ -1511,6 +1475,7 @@ pub fn group_menu_with(
         placing.push(
             MenuItem::new("pin", if g.pinned { "Unpin Group" } else { "Pin Group" })
                 .icon(if g.pinned { Icon::PinSlash } else { Icon::Pin })
+                .enabled(g.pinned || !g.profile_id.is_incognito())
                 .msg(store(Action::UpdateGroup {
                     group: group.clone(),
                     patch: GroupPatch {
@@ -1698,23 +1663,16 @@ pub fn profile_switch_items(
     if window.kind == WindowKind::Incognito {
         return Vec::new();
     }
-    state
-        .profile_order
-        .iter()
-        .filter_map(|id| state.profile(id.as_str()).map(|p| (id, p)))
-        .map(|(id, profile)| {
-            let swatch = Some(hsla(ardia_theme::profile_accent(profile.look())));
-            let switch = MenuItem::new(
-                SharedString::from(format!("profile:{id}")),
-                profile.name.clone(),
-            )
-            .checked(*id == window.profile_id)
-            .swatch(swatch)
-            .shortcut(hint(state, &format!("switchProfile:{id}")))
-            .msg(store(Action::SwitchProfile {
-                window: window.id.clone(),
-                profile: id.clone(),
-            }));
+    profile_menu_rows(state)
+        .map(|row| {
+            let id = row.id;
+            let switch = MenuItem::profile(format!("profile:{id}"), &row)
+                .checked(*id == window.profile_id)
+                .shortcut(hint(state, &format!("switchProfile:{id}")))
+                .msg(store(Action::SwitchProfile {
+                    window: window.id.clone(),
+                    profile: id.clone(),
+                }));
             let alternate = new_window_alternates
                 .then(|| crate::keybindings::profile_window_hint(state, id.as_str()))
                 .flatten();
@@ -1722,9 +1680,10 @@ pub fn profile_switch_items(
                 Some(keys) => switch.alternate(
                     MenuItem::new(
                         SharedString::from(format!("profile-window:{id}")),
-                        format!("{} \u{2197}", profile.name),
+                        format!("{} \u{2197}", row.title),
                     )
-                    .swatch(swatch)
+                    .verbatim()
+                    .swatch(Some(hsla(row.accent)))
                     .shortcut(keys)
                     .msg(Msg::Count("profile_menu_new_windows"))
                     .msg(Msg::Command(SharedString::from(format!("newWindow:{id}")))),
