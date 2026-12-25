@@ -312,6 +312,17 @@ thread_local! {
     static WINDOWS_CAPTIONS_RIGHT_FOR_TESTS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn right_captions_for_test() -> impl Drop {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WINDOWS_CAPTIONS_RIGHT_FOR_TESTS.with(|flag| flag.set(self.0));
+        }
+    }
+    Restore(WINDOWS_CAPTIONS_RIGHT_FOR_TESTS.with(|flag| flag.replace(Some(true))))
+}
+
 pub fn placement(platform: Platform, spot: Spot, maximized: bool, frame: WindowFrame) -> Placement {
     let sides = sides(platform, maximized, frame);
     match platform {
@@ -796,6 +807,46 @@ pub fn inked_caption_button(
     } else {
         button.child(glyph(ink.icon)).into_any_element()
     }
+}
+
+/// Little Ardia reserves this strip at the trailing edge only when the Windows
+/// right-caption preference is in effect. All other platforms retain their placement.
+pub(crate) fn little_caption_room(platform: Platform, frame: WindowFrame) -> f32 {
+    if platform != Platform::Windows || !windows_captions_right() || frame.full_screen {
+        return 0.;
+    }
+    corner_room(captions(platform, false, frame).len())
+}
+
+pub(crate) fn little_captions(
+    width: f32,
+    p: &Palette,
+    platform: Platform,
+    maximized: bool,
+    frame: WindowFrame,
+    close: CloseWith,
+) -> Vec<AnyElement> {
+    let first = ardia_theme::layout::lights::LITTLE_ARDIA_CENTER;
+    if little_caption_room(platform, frame) == 0. {
+        return caption_buttons(first, p, platform, maximized, frame, close);
+    }
+    let buttons = captions(platform, maximized, frame);
+    let m = corner_metrics();
+    let first_x =
+        width - CORNER_INSET - m.button / 2. - buttons.len().saturating_sub(1) as f32 * m.pitch;
+    buttons
+        .into_iter()
+        .enumerate()
+        .map(|(i, button)| {
+            inked_caption_button(
+                button,
+                [first_x + i as f32 * m.pitch, first[1]],
+                CaptionInk::of_palette(p),
+                m,
+                std::rc::Rc::clone(&close),
+            )
+        })
+        .collect()
 }
 
 pub fn caption_buttons(
@@ -1703,7 +1754,7 @@ mod tests {
         );
         assert_placed(case, Spot::Bare, [&[], &[], &[]]);
         for spot in EVERY_SPOT {
-            assert!(!placed(spot).header_menu, "{spot:?}: the … is drawn");
+            assert!(!placed(spot).header_menu, "{spot:?}: the Ã¢â‚¬Â¦ is drawn");
         }
         assert_eq!(
             strip_peek_controls(Platform::Linux, false, WindowFrame::OWN, true),
@@ -2263,8 +2314,8 @@ mod tests {
 
     #[test]
     fn windows_right_corner_keeps_the_menu_and_left_sidebar_in_place() {
-        use ardia_state::model::EffectiveLayout;
         use Control::*;
+        use ardia_state::model::EffectiveLayout;
         let _windows = Pinned::on(Platform::Windows);
         WINDOWS_CAPTIONS_RIGHT_FOR_TESTS.with(|flag| {
             flag.set(Some(true));

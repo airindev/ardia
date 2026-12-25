@@ -1307,6 +1307,10 @@ impl LittleArdiaWindowView {
             window_edge_radius: window_corner.current,
         });
         let layout = ChromeLayout {
+            window_frame: crate::window::caption_buttons::WindowFrame::of(
+                window,
+                window.is_fullscreen(),
+            ),
             card,
             toolbar: 0.0,
             lights: Some(ardia_theme::layout::lights::LITTLE_ARDIA_CENTER),
@@ -1453,8 +1457,8 @@ impl LittleArdiaWindowView {
                 panel_open: self.panel.is_open(),
             },
         )
-        .children(crate::window::caption_buttons::caption_buttons(
-            ardia_theme::layout::lights::LITTLE_ARDIA_CENTER,
+        .children(crate::window::caption_buttons::little_captions(
+            width,
             &p,
             crate::window::caption_buttons::platform(),
             crate::window::caption_buttons::maximized_for_buttons(
@@ -1680,6 +1684,9 @@ pub fn fits_below_saved(fitted: [f32; 2], saved: [f64; 2]) -> bool {
 pub fn nav_left(frame: crate::window::caption_buttons::WindowFrame) -> f32 {
     let first = ardia_theme::layout::lights::LITTLE_ARDIA_CENTER;
     let platform = crate::window::caption_buttons::platform();
+    if crate::window::caption_buttons::little_caption_room(platform, frame) > 0. {
+        return small_chrome::SMALL_INSET;
+    }
     let after_lights =
         first[0] + 2.0 * TRAFFIC_LIGHT_PITCH + NAV_CENTER_PAST_ZOOM - SMALL_BAR_BUTTON / 2.0;
     let gap = SMALL_BAR_GAP * 3.0;
@@ -1737,6 +1744,14 @@ fn nav_buttons(
 
 pub fn field_left(frame: crate::window::caption_buttons::WindowFrame) -> f32 {
     nav_left(frame) + nav_pitch() + SMALL_BAR_BUTTON + SMALL_FIELD_GAP
+}
+
+fn trailing_tools_inset(c: &Chrome) -> f32 {
+    bar_trailing(c.layout.window_edge_radius)
+        + crate::window::caption_buttons::little_caption_room(
+            crate::window::caption_buttons::platform(),
+            c.layout.window_frame,
+        )
 }
 
 const BAR_BUTTONS: usize = 2;
@@ -1826,7 +1841,7 @@ fn little_bar(
         .child(
             div()
                 .absolute()
-                .right(px(bar_trailing(c.layout.window_edge_radius)))
+                .right(px(trailing_tools_inset(c)))
                 .top(px(button_top))
                 .flex()
                 .gap(px(SMALL_BAR_GAP))
